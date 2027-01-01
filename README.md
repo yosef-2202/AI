@@ -64,9 +64,9 @@ Cài `flyctl` và đăng nhập (`fly auth login`), sau đó:
 
 ### Bước 3: Đặt secrets trên Fly.io
 ```bash
-fly secrets set API_AUTH_TOKEN="<chuoi-bi-mat-tu-dat>" AI_KEYS='["AIza...","gsk_...","sk-or-..."]'
+fly secrets set API_AUTH_TOKEN="<chuoi-bi-mat-tu-dat>"
 ```
-*(Nếu chỉ muốn chạy thuần YOLO11n Tầng 1, có thể bỏ qua `AI_KEYS`.)*
+*(**Không cần đặt `AI_KEYS` trên Fly.io nữa!** Home Hub tự động đồng bộ danh sách key AI đang bật sang `fly-cam-ai` qua `POST /api/sync_keys` và kèm trong mỗi request `/v1/chat/completions`. Bạn vẫn có thể đặt `AI_KEYS='[...]'` làm key dự phòng cố định nếu muốn.)*
 
 ### Bước 4: Deploy & kiểm tra
 Mỗi lần push lên nhánh `main`, GitHub Actions (`.github/workflows/fly-deploy.yml`) sẽ tự chạy `flyctl deploy --remote-only`.

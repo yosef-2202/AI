@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -32,7 +32,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.1.0";
 const INPUT_SIZE: u32 = 640;
 const MAX_BODY_BYTES: usize = 12 * 1024 * 1024;
 const DEFAULT_WATCH_CLASSES: &str = "person,bicycle,car,motorcycle,bus,truck,cat,dog";
@@ -313,46 +313,84 @@ struct KeyStat {
 }
 
 struct KeyPool {
-    keys: Vec<ApiKeyEntry>,
     state: Mutex<KeyPoolState>,
 }
 
 struct KeyPoolState {
+    env_keys: Vec<ApiKeyEntry>,
+    hub_keys: Vec<ApiKeyEntry>,
     rr_idx: usize,
     stats: HashMap<String, KeyStat>,
+}
+
+fn merge_keys(env_keys: &[ApiKeyEntry], hub_keys: &[ApiKeyEntry]) -> Vec<ApiKeyEntry> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for k in hub_keys.iter().chain(env_keys.iter()) {
+        if seen.insert(k.key.clone()) {
+            out.push(k.clone());
+        }
+    }
+    out
 }
 
 impl KeyPool {
     fn from_env() -> Self {
         let raw = env::var("AI_KEYS").unwrap_or_default();
-        let keys = parse_bulk_keys(&raw);
+        let env_keys = parse_bulk_keys(&raw);
         Self {
-            keys,
             state: Mutex::new(KeyPoolState {
+                env_keys,
+                hub_keys: Vec::new(),
                 rr_idx: 0,
                 stats: HashMap::new(),
             }),
         }
     }
 
+    fn set_hub_keys(&self, keys: Vec<String>) -> usize {
+        let mut seen = BTreeSet::new();
+        let mut parsed = Vec::new();
+        for (idx, raw_k) in keys.into_iter().enumerate() {
+            let k = raw_k.trim().to_string();
+            if k.len() < 16 || k == "homehub-router" || !seen.insert(k.clone()) {
+                continue;
+            }
+            let provider = Provider::from_key(&k);
+            // Stable id derived from key suffix so cooldown stats survive re-syncs
+            let tail: String = k.chars().rev().take(6).collect::<String>().chars().rev().collect();
+            parsed.push(ApiKeyEntry {
+                id: format!("hub-{}-{idx}-{tail}", provider.name()),
+                provider,
+                key: k,
+            });
+        }
+        let count = parsed.len();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.hub_keys = parsed;
+        count
+    }
+
     fn len(&self) -> usize {
-        self.keys.len()
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        merge_keys(&st.env_keys, &st.hub_keys).len()
     }
 
     fn candidates(&self) -> Vec<ApiKeyEntry> {
-        if self.keys.is_empty() {
-            return Vec::new();
-        }
         let now = now_unix();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let n = self.keys.len();
+        let all = merge_keys(&st.env_keys, &st.hub_keys);
+        if all.is_empty() {
+            return Vec::new();
+        }
+        let n = all.len();
         let start = st.rr_idx % n;
         st.rr_idx = (st.rr_idx + 1) % n;
 
         let mut ready = Vec::new();
         let mut cooling = Vec::new();
         for offset in 0..n {
-            let entry = &self.keys[(start + offset) % n];
+            let entry = &all[(start + offset) % n];
             let cooldown_until = st
                 .stats
                 .get(&entry.id)
@@ -472,13 +510,152 @@ struct Detection {
     y2: f32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct HubLinkState {
+    hub_url: String,
+    hub_version: String,
+    last_seen_unix: u64,
+    synced_keys_count: usize,
+    hub_health_ok: Option<bool>,
+    hub_latency_ms: Option<u64>,
+    hub_last_check_err: String,
+}
+
+impl HubLinkState {
+    fn from_env() -> Self {
+        let hub_url = env::var("HUB_URL")
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        Self {
+            hub_url,
+            ..Self::default()
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let now = now_unix();
+        let last_seen_sec_ago = if self.last_seen_unix > 0 {
+            Some(now.saturating_sub(self.last_seen_unix))
+        } else {
+            None
+        };
+        let connected_recently = last_seen_sec_ago.is_some_and(|s| s <= 300);
+        json!({
+            "connected_recently": connected_recently,
+            "last_seen_sec_ago": last_seen_sec_ago,
+            "synced_keys_count": self.synced_keys_count,
+            "hub_url": self.hub_url,
+            "hub_version": self.hub_version,
+            "hub_health_ok": self.hub_health_ok,
+            "hub_latency_ms": self.hub_latency_ms,
+            "hub_last_check_err": self.hub_last_check_err,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     config: AppConfig,
+    _env: Arc<ort::environment::Environment>,
     session: Arc<Mutex<Session>>,
     key_pool: Arc<KeyPool>,
+    hub_link: Arc<Mutex<HubLinkState>>,
     http: Client,
     metrics: Arc<Metrics>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct HealthQuery {
+    #[serde(default)]
+    probe_hub: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SyncKeysRequest {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    hub_url: String,
+    #[serde(default)]
+    hub_version: String,
+    #[serde(default)]
+    probe_hub: bool,
+}
+
+fn is_public_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let low = host.to_ascii_lowercase();
+    if low == "localhost"
+        || low.starts_with("127.")
+        || low.starts_with("192.168.")
+        || low.starts_with("10.")
+        || low.starts_with("172.16.")
+    {
+        return false;
+    }
+    true
+}
+
+async fn probe_hub_health(state: &AppState) {
+    let hub_url = state
+        .hub_link
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .hub_url
+        .clone();
+    if hub_url.is_empty() || !is_public_http_url(&hub_url) {
+        return;
+    }
+    let url = format!("{}/api/health", hub_url.trim_end_matches('/'));
+    let t0 = Instant::now();
+    match state
+        .http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(r) => {
+            let ms = t0.elapsed().as_millis() as u64;
+            let ok = r.status().is_success();
+            let ver = if ok {
+                r.json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_string))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut hl = state.hub_link.lock().unwrap_or_else(|e| e.into_inner());
+            hl.hub_health_ok = Some(ok);
+            hl.hub_latency_ms = Some(ms);
+            if !ver.is_empty() {
+                hl.hub_version = ver;
+            }
+            hl.hub_last_check_err = if ok {
+                String::new()
+            } else {
+                format!("HTTP {}", r.status().as_u16())
+            };
+        }
+        Err(e) => {
+            let mut hl = state.hub_link.lock().unwrap_or_else(|e| e.into_inner());
+            hl.hub_health_ok = Some(false);
+            hl.hub_latency_ms = None;
+            hl.hub_last_check_err = truncate_chars(&e.to_string(), 160);
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1186,9 +1363,20 @@ fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> std::result::Re
     }
 }
 
-async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+async fn health_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HealthQuery>,
+) -> impl IntoResponse {
+    if q.probe_hub == "1" || q.probe_hub.eq_ignore_ascii_case("true") {
+        probe_hub_health(&state).await;
+    }
     let watch: Vec<&String> = state.config.watch_classes.iter().collect();
     let escalate: Vec<&String> = state.config.escalate_classes.iter().collect();
+    let hub_link = state
+        .hub_link
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .to_json();
     Json(json!({
         "ok": true,
         "service": "fly-cam-ai",
@@ -1198,6 +1386,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "tier2_enabled": state.config.enable_tier2,
         "tier2_keys_count": state.key_pool.len(),
         "auth_enabled": state.config.api_auth_token.is_some(),
+        "hub_link": hub_link,
         "config": {
             "yolo_conf": state.config.yolo_conf,
             "yolo_iou": state.config.yolo_iou,
@@ -1214,6 +1403,51 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
             "detect_requests": state.metrics.detect_requests.load(Ordering::Relaxed),
         }
     }))
+}
+
+async fn sync_keys_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SyncKeysRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.config.api_auth_token) {
+        return resp;
+    }
+    let synced_count = state.key_pool.set_hub_keys(req.keys);
+    {
+        let mut hl = state.hub_link.lock().unwrap_or_else(|e| e.into_inner());
+        hl.last_seen_unix = now_unix();
+        hl.synced_keys_count = synced_count;
+        let hu = req.hub_url.trim().trim_end_matches('/');
+        if !hu.is_empty() {
+            hl.hub_url = hu.to_string();
+        }
+        let hv = req.hub_version.trim();
+        if !hv.is_empty() {
+            hl.hub_version = hv.to_string();
+        }
+    }
+    if req.probe_hub {
+        probe_hub_health(&state).await;
+    }
+    let hub_link = state
+        .hub_link
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .to_json();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "synced_keys_count": synced_count,
+            "total_tier2_keys": state.key_pool.len(),
+            "fly_version": VERSION,
+            "model": "yolo11n",
+            "tier1_ready": true,
+            "hub_link": hub_link,
+        })),
+    )
+        .into_response()
 }
 
 async fn detect_handler(
@@ -1270,13 +1504,47 @@ async fn detect_handler(
 async fn chat_completions_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    Json(mut payload): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, &state.config.api_auth_token) {
         return resp;
     }
     let req_started = Instant::now();
     state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+
+    // Extract & strip Home Hub metadata/synced keys so they are never forwarded to upstream LLMs
+    let (hub_keys_opt, hub_url_opt, hub_ver_opt) = if let Some(obj) = payload.as_object_mut() {
+        let hk = obj.remove("hub_ai_keys").and_then(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+        });
+        let hu = obj
+            .remove("hub_url")
+            .and_then(|v| v.as_str().map(|s| s.trim().trim_end_matches('/').to_string()));
+        let hv = obj
+            .remove("hub_version")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()));
+        (hk, hu, hv)
+    } else {
+        (None, None, None)
+    };
+    {
+        let synced = hub_keys_opt.map(|ks| state.key_pool.set_hub_keys(ks));
+        let mut hl = state.hub_link.lock().unwrap_or_else(|e| e.into_inner());
+        hl.last_seen_unix = now_unix();
+        if let Some(cnt) = synced {
+            hl.synced_keys_count = cnt;
+        }
+        if let Some(u) = hub_url_opt.filter(|s| !s.is_empty()) {
+            hl.hub_url = u;
+        }
+        if let Some(v) = hub_ver_opt.filter(|s| !s.is_empty()) {
+            hl.hub_version = v;
+        }
+    }
 
     let temperature = payload
         .get("temperature")
@@ -1541,7 +1809,11 @@ async fn main() -> Result<()> {
         "Đang nạp YOLO11n ONNX Runtime..."
     );
 
-    let session = Session::builder()
+    let environment = ort::init()
+        .build()
+        .map_err(|e| anyhow!("Không khởi tạo được ONNX Environment: {e}"))?;
+
+    let session = Session::builder(&environment)
         .map_err(|e| anyhow!("Không tạo được Session::builder(): {e}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| anyhow!("Lỗi đặt OptimizationLevel: {e}"))?
@@ -1551,6 +1823,7 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow!("Không nạp được model {}: {e}", cfg.model_path))?;
 
     let key_pool = Arc::new(KeyPool::from_env());
+    let hub_link = Arc::new(Mutex::new(HubLinkState::from_env()));
     let http = Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -1565,8 +1838,10 @@ async fn main() -> Result<()> {
 
     let state = AppState {
         config: cfg,
+        _env: Arc::new(environment),
         session: Arc::new(Mutex::new(session)),
         key_pool,
+        hub_link,
         http,
         metrics: Arc::new(Metrics::default()),
     };
@@ -1579,6 +1854,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/", get(health_handler))
         .route("/health", get(health_handler))
+        .route("/api/sync_keys", post(sync_keys_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/api/detect", post(detect_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
