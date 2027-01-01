@@ -627,6 +627,7 @@ async fn probe_hub_health(state: &AppState) {
     {
         Ok(r) => {
             let ms = t0.elapsed().as_millis() as u64;
+            let status_code = r.status().as_u16();
             let ok = r.status().is_success();
             let ver = if ok {
                 r.json::<Value>()
@@ -646,7 +647,7 @@ async fn probe_hub_health(state: &AppState) {
             hl.hub_last_check_err = if ok {
                 String::new()
             } else {
-                format!("HTTP {}", r.status().as_u16())
+                format!("HTTP {status_code}")
             };
         }
         Err(e) => {

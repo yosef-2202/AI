@@ -1,5 +1,5 @@
 # Multi-stage build for Rust + YOLO11n ONNX Runtime (Fly.io)
-FROM rust:1.92-bookworm AS builder
+FROM rust:1.92-trixie AS builder
 
 WORKDIR /app
 
@@ -30,7 +30,7 @@ RUN touch src/main.rs && cargo build --release
 RUN mkdir -p /app/lib \
     && find /app/target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp -a {} /app/lib/ \; || true
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
