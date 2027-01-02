@@ -32,7 +32,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.2.0";
 const INPUT_SIZE: u32 = 640;
 const MAX_BODY_BYTES: usize = 12 * 1024 * 1024;
 const DEFAULT_WATCH_CLASSES: &str = "person,bicycle,car,motorcycle,bus,truck,cat,dog";
@@ -233,6 +233,8 @@ struct Metrics {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
+    Muse,
+    Custom,
     Gemini,
     Groq,
     OpenRouter,
@@ -253,17 +255,32 @@ impl Provider {
         }
     }
 
+    fn from_str_or_key(prov: &str, key: &str) -> Self {
+        match prov.trim().to_ascii_lowercase().as_str() {
+            "muse" => Self::Muse,
+            "custom" => Self::Custom,
+            "gemini" => Self::Gemini,
+            "groq" => Self::Groq,
+            "openrouter" => Self::OpenRouter,
+            "openai" => Self::OpenAI,
+            _ => Self::from_key(key),
+        }
+    }
+
     fn priority(self) -> u8 {
         match self {
-            Self::Gemini => 0,
-            Self::Groq => 1,
-            Self::OpenRouter => 2,
-            Self::OpenAI => 3,
+            Self::Muse | Self::Custom => 0,
+            Self::Gemini => 1,
+            Self::Groq => 2,
+            Self::OpenRouter => 3,
+            Self::OpenAI => 4,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
+            Self::Muse => "muse",
+            Self::Custom => "custom",
             Self::Gemini => "gemini",
             Self::Groq => "groq",
             Self::OpenRouter => "openrouter",
@@ -273,6 +290,8 @@ impl Provider {
 
     fn base_url(self) -> &'static str {
         match self {
+            Self::Muse => "https://api.meta.ai/v1",
+            Self::Custom => "https://api.openai.com/openai/v1",
             Self::Gemini => "https://generativelanguage.googleapis.com",
             Self::Groq => "https://api.groq.com/openai/v1",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
@@ -282,6 +301,8 @@ impl Provider {
 
     fn models(self) -> &'static [&'static str] {
         match self {
+            Self::Muse => &["muse-ember-1.1", "muse-spark"],
+            Self::Custom => &["gpt-4o-mini"],
             Self::Gemini => &["gemini-2.5-flash", "gemini-2.0-flash"],
             Self::Groq => &[
                 "meta-llama/llama-4-scout-17b-16e-instruct",
@@ -297,11 +318,38 @@ impl Provider {
     }
 }
 
+fn normalize_openai_base(raw: &str) -> String {
+    let u = raw.trim().trim_end_matches('/');
+    let stripped = u.strip_suffix("/chat/completions").unwrap_or(u);
+    stripped.trim_end_matches('/').to_string()
+}
+
+fn split_models(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+struct HubKeyEntry {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+}
+
 #[derive(Clone, Debug)]
 struct ApiKeyEntry {
     id: String,
     key: String,
     provider: Provider,
+    base_url: String,
+    models: Vec<String>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -348,9 +396,25 @@ impl KeyPool {
         }
     }
 
-    fn set_hub_keys(&self, keys: Vec<String>) -> usize {
+    fn set_hub_keys(&self, keys: Vec<String>, entries: Vec<HubKeyEntry>) -> usize {
         let mut seen = BTreeSet::new();
         let mut parsed = Vec::new();
+        for (idx, ent) in entries.into_iter().enumerate() {
+            let k = ent.key.trim().to_string();
+            if k.len() < 16 || k == "homehub-router" || !seen.insert(k.clone()) {
+                continue;
+            }
+            let provider = Provider::from_str_or_key(&ent.provider, &k);
+            let tail: String = k.chars().rev().take(6).collect::<String>().chars().rev().collect();
+            parsed.push(ApiKeyEntry {
+                id: format!("hub-{}-{idx}-{tail}", provider.name()),
+                provider,
+                key: k,
+                base_url: normalize_openai_base(&ent.base_url),
+                models: split_models(&ent.model),
+            });
+        }
+        let base_idx = parsed.len();
         for (idx, raw_k) in keys.into_iter().enumerate() {
             let k = raw_k.trim().to_string();
             if k.len() < 16 || k == "homehub-router" || !seen.insert(k.clone()) {
@@ -360,9 +424,11 @@ impl KeyPool {
             // Stable id derived from key suffix so cooldown stats survive re-syncs
             let tail: String = k.chars().rev().take(6).collect::<String>().chars().rev().collect();
             parsed.push(ApiKeyEntry {
-                id: format!("hub-{}-{idx}-{tail}", provider.name()),
+                id: format!("hub-{}-{}-{tail}", provider.name(), base_idx + idx),
                 provider,
                 key: k,
+                base_url: String::new(),
+                models: Vec::new(),
             });
         }
         let count = parsed.len();
@@ -454,34 +520,53 @@ fn parse_bulk_keys(raw: &str) -> Vec<ApiKeyEntry> {
         return Vec::new();
     }
 
-    let mut raw_tokens: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+
     if trimmed.starts_with('[') {
         if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
-            for v in arr {
+            for (idx, v) in arr.iter().enumerate() {
                 if let Some(s) = v.as_str() {
-                    raw_tokens.push(s.trim().to_string());
+                    let key = s.trim().to_string();
+                    if key.len() >= 16 && key != "homehub-router" && seen.insert(key.clone()) {
+                        let provider = Provider::from_key(&key);
+                        out.push(ApiKeyEntry {
+                            id: format!("{}-{idx}", provider.name()),
+                            provider,
+                            key,
+                            base_url: String::new(),
+                            models: Vec::new(),
+                        });
+                    }
+                } else if let Some(obj) = v.as_object() {
+                    let key = obj.get("key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                    if key.len() >= 16 && key != "homehub-router" && seen.insert(key.clone()) {
+                        let prov_s = obj.get("provider").and_then(|x| x.as_str()).unwrap_or("");
+                        let base_url = normalize_openai_base(obj.get("base_url").and_then(|x| x.as_str()).unwrap_or(""));
+                        let models = split_models(obj.get("model").and_then(|x| x.as_str()).unwrap_or(""));
+                        let provider = Provider::from_str_or_key(prov_s, &key);
+                        out.push(ApiKeyEntry {
+                            id: format!("{}-{idx}", provider.name()),
+                            provider,
+                            key,
+                            base_url,
+                            models,
+                        });
+                    }
                 }
             }
-        }
-    }
-    if raw_tokens.is_empty() {
-        for tok in trimmed.split(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']' | '"' | '\'')
-        }) {
-            let t = tok.trim();
-            if !t.is_empty() {
-                raw_tokens.push(t.to_string());
+            if !out.is_empty() {
+                return out;
             }
         }
     }
 
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (idx, key) in raw_tokens.into_iter().enumerate() {
-        if key.len() < 16 || key == "homehub-router" {
-            continue;
-        }
-        if !seen.insert(key.clone()) {
+    for (idx, tok) in trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']' | '"' | '\''))
+        .enumerate()
+    {
+        let key = tok.trim().to_string();
+        if key.len() < 16 || key == "homehub-router" || !seen.insert(key.clone()) {
             continue;
         }
         let provider = Provider::from_key(&key);
@@ -489,6 +574,8 @@ fn parse_bulk_keys(raw: &str) -> Vec<ApiKeyEntry> {
             id: format!("{}-{idx}", provider.name()),
             provider,
             key,
+            base_url: String::new(),
+            models: Vec::new(),
         });
     }
     out
@@ -576,6 +663,8 @@ struct HealthQuery {
 struct SyncKeysRequest {
     #[serde(default)]
     keys: Vec<String>,
+    #[serde(default)]
+    key_entries: Vec<HubKeyEntry>,
     #[serde(default)]
     hub_url: String,
     #[serde(default)]
@@ -1219,17 +1308,27 @@ async fn call_gemini(
 
 async fn call_openai_compat(
     http: &Client,
-    provider: Provider,
-    api_key: &str,
+    entry: &ApiKeyEntry,
     messages: &Value,
     temperature: f64,
     max_tokens: u64,
 ) -> std::result::Result<(String, String), (u16, String)> {
-    let url = format!("{}/chat/completions", provider.base_url());
+    let provider = entry.provider;
+    let base = if !entry.base_url.is_empty() {
+        normalize_openai_base(&entry.base_url)
+    } else {
+        provider.base_url().to_string()
+    };
+    let url = format!("{base}/chat/completions");
+    let models: Vec<String> = if !entry.models.is_empty() {
+        entry.models.clone()
+    } else {
+        provider.models().iter().map(|s| s.to_string()).collect()
+    };
     let mut last_code = 500u16;
     let mut last_err = String::new();
 
-    for model in provider.models() {
+    for model in models {
         let body = json!({
             "model": model,
             "messages": messages,
@@ -1238,8 +1337,8 @@ async fn call_openai_compat(
         });
         let mut req = http
             .post(&url)
-            .bearer_auth(api_key)
-            .header("User-Agent", "fly-cam-ai/1.0")
+            .bearer_auth(&entry.key)
+            .header("User-Agent", "fly-cam-ai/1.2")
             .json(&body);
         if provider == Provider::OpenRouter {
             req = req.header("X-Title", "CamAI");
@@ -1309,11 +1408,10 @@ async fn call_tier2_vlm(
             Provider::Gemini => {
                 call_gemini(&state.http, &entry.key, messages, temperature, max_tokens).await
             }
-            other => {
+            _ => {
                 call_openai_compat(
                     &state.http,
-                    other,
-                    &entry.key,
+                    &entry,
                     messages,
                     temperature,
                     max_tokens,
@@ -1414,7 +1512,7 @@ async fn sync_keys_handler(
     if let Err(resp) = check_auth(&headers, &state.config.api_auth_token) {
         return resp;
     }
-    let synced_count = state.key_pool.set_hub_keys(req.keys);
+    let synced_count = state.key_pool.set_hub_keys(req.keys, req.key_entries);
     {
         let mut hl = state.hub_link.lock().unwrap_or_else(|e| e.into_inner());
         hl.last_seen_unix = now_unix();
@@ -1514,7 +1612,7 @@ async fn chat_completions_handler(
     state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
 
     // Extract & strip Home Hub metadata/synced keys so they are never forwarded to upstream LLMs
-    let (hub_keys_opt, hub_url_opt, hub_ver_opt) = if let Some(obj) = payload.as_object_mut() {
+    let (hub_keys_opt, hub_entries_opt, hub_url_opt, hub_ver_opt) = if let Some(obj) = payload.as_object_mut() {
         let hk = obj.remove("hub_ai_keys").and_then(|v| {
             v.as_array().map(|arr| {
                 arr.iter()
@@ -1522,18 +1620,28 @@ async fn chat_completions_handler(
                     .collect::<Vec<_>>()
             })
         });
+        let he = obj.remove("hub_ai_key_entries").and_then(|v| {
+            serde_json::from_value::<Vec<HubKeyEntry>>(v).ok()
+        });
         let hu = obj
             .remove("hub_url")
             .and_then(|v| v.as_str().map(|s| s.trim().trim_end_matches('/').to_string()));
         let hv = obj
             .remove("hub_version")
             .and_then(|v| v.as_str().map(|s| s.trim().to_string()));
-        (hk, hu, hv)
+        (hk, he, hu, hv)
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
     {
-        let synced = hub_keys_opt.map(|ks| state.key_pool.set_hub_keys(ks));
+        let synced = if hub_keys_opt.is_some() || hub_entries_opt.is_some() {
+            Some(state.key_pool.set_hub_keys(
+                hub_keys_opt.unwrap_or_default(),
+                hub_entries_opt.unwrap_or_default(),
+            ))
+        } else {
+            None
+        };
         let mut hl = state.hub_link.lock().unwrap_or_else(|e| e.into_inner());
         hl.last_seen_unix = now_unix();
         if let Some(cnt) = synced {
@@ -1757,6 +1865,82 @@ async fn chat_completions_handler(
         .into_response()
 }
 
+async fn vision_raw_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut payload): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.config.api_auth_token) {
+        return resp;
+    }
+    let req_started = Instant::now();
+    let (hub_keys_opt, hub_entries_opt, hub_url_opt, hub_ver_opt) = if let Some(obj) = payload.as_object_mut() {
+        let hk = obj.remove("hub_ai_keys").and_then(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+        });
+        let he = obj.remove("hub_ai_key_entries").and_then(|v| {
+            serde_json::from_value::<Vec<HubKeyEntry>>(v).ok()
+        });
+        let hu = obj
+            .remove("hub_url")
+            .and_then(|v| v.as_str().map(|s| s.trim().trim_end_matches('/').to_string()));
+        let hv = obj
+            .remove("hub_version")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()));
+        (hk, he, hu, hv)
+    } else {
+        (None, None, None, None)
+    };
+    {
+        let synced = if hub_keys_opt.is_some() || hub_entries_opt.is_some() {
+            Some(state.key_pool.set_hub_keys(
+                hub_keys_opt.unwrap_or_default(),
+                hub_entries_opt.unwrap_or_default(),
+            ))
+        } else {
+            None
+        };
+        let mut hl = state.hub_link.lock().unwrap_or_else(|e| e.into_inner());
+        hl.last_seen_unix = now_unix();
+        if let Some(cnt) = synced {
+            hl.synced_keys_count = cnt;
+        }
+        if let Some(u) = hub_url_opt.filter(|s| !s.is_empty()) {
+            hl.hub_url = u;
+        }
+        if let Some(v) = hub_ver_opt.filter(|s| !s.is_empty()) {
+            hl.hub_version = v;
+        }
+    }
+    let temperature = payload.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.2);
+    let max_tokens = payload.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(300);
+    let messages = payload.get("messages").cloned().unwrap_or_else(|| json!([]));
+    match call_tier2_vlm(&state, &messages, temperature, max_tokens, true).await {
+        Ok((model, content)) => {
+            let meta = json!({
+                "tier_used": "vision_raw",
+                "yolo_ms": 0,
+                "total_ms": req_started.elapsed().as_millis(),
+                "detections": []
+            });
+            (
+                StatusCode::OK,
+                Json(wrap_openai_response(&model, &content, meta)),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": { "message": err } })),
+        )
+            .into_response(),
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -1857,6 +2041,7 @@ async fn main() -> Result<()> {
         .route("/health", get(health_handler))
         .route("/api/sync_keys", post(sync_keys_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/v1/vision/raw", post(vision_raw_handler))
         .route("/api/detect", post(detect_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(cors)
